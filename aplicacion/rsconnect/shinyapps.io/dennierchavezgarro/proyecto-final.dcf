@@ -1,0 +1,11 @@
+name: proyecto-final
+title:
+username: dennierchavezgarro
+account: dennierchavezgarro
+server: shinyapps.io
+hostUrl: https://api.shinyapps.io/v1
+appId: 18585150
+appGuid:
+bundleId: 12903114
+url: https://dennierchavezgarro.shinyapps.io/proyecto-final/
+version: 1
