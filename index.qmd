@@ -1,0 +1,630 @@
+---
+title: "Distribución espacio-temporal de la precipitación en la subcuenca del río Liberia, Guanacaste (enero–septiembre de 2026)"
+subtitle: "Proyecto final – PF-0953 Programación en R (2026-II)"
+author: "Dennier Chávez Garro"
+abstract: |
+  Este documento analiza el comportamiento de la precipitación y la temperatura en la ciudad de Liberia, incluida en la subcuenca del río Liberia, Guanacaste, Costa Rica, con énfasis en el período comprendido entre enero y septiembre de 2026. Para ello, se utilizaron registros diarios de precipitación del conjunto satelital CHIRPS, datos de temperatura mínima, máxima y media diaria del reanálisis climático ERA5-Land y la delimitación geográfica de la subcuenca en formato vectorial GeoJSON. Mediante programación en R, los datos fueron depurados, integrados espacialmente y agregados para comparar la evolución acumulada de 2026 frente a años anteriores, evaluar la variabilidad temporal y espacial de la lluvia y examinar su relación con la temperatura media diaria. Asimismo, se desarrollaron tablas, gráficos interactivos y mapas web que permiten explorar la distribución de los eventos extremos de lluvia y su vínculo con el riesgo urbano. Como principales hallazgos, se determinó que el régimen de precipitaciones durante enero a septiembre de 2026 presentó una disminución notable respecto al comportamiento observado en años previos. Adicionalmente, el contraste entre los acumulados registrados y la recurrencia de anegamientos indica que las inundaciones en la zona urbana de Liberia obedecen principalmente a deficiencias en la infraestructura pluvial y no a un incremento anómalo en el volumen de precipitación.
+title-block-banner: "#f0f3f5"
+title-block-banner-color: "black"
+date: 2026-12-04
+lang: es
+number-sections: true
+crossref:
+  chapters: false
+format:
+  html:
+    theme: flatly
+    toc: true
+    toc-title: "Contenido"
+    toc-depth: 3
+    code-fold: true
+    code-summary: "Mostrar código"
+    code-tools: true
+    embed-resources: true
+    mainfont: "Inter"
+    include-in-header:
+      - text: |
+          <link rel="preconnect" href="https://fonts.googleapis.com">
+          <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+          <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+          <style>
+            body, h1, h2, h3, h4, h5, h6, p, li, table {
+              font-family: 'Inter', sans-serif !important;
+            }
+          </style>
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: carga de datos
+#| code-summary: "Mostrar código: paquetes, importación, preparación de datos y cálculos del documento"
+#| output: false
+
+# carga de bibliotecas
+library(tidyverse)   # incluye readr, dplyr, lubridate y ggplot2
+library(scales)
+library(knitr)
+library(plotly)
+library(DT)
+library(sf)
+library(leaflet)
+library(ggspatial)
+
+inicio_periodo <- as.Date("2026-01-01")
+fin_periodo    <- as.Date("2026-09-30")
+
+meses_es    <- c("Ene", "Feb", "Mar", "Abr", "May", "Jun",
+                 "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
+meses_largo <- c("enero", "febrero", "marzo", "abril", "mayo", "junio",
+                 "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre")
+
+fecha_larga <- function(x) {
+  paste(as.integer(format(x, "%d")), "de",
+        meses_largo[as.integer(format(x, "%m"))], "de", format(x, "%Y"))
+}
+fmt <- function(x, d = 0) {
+  format(round(as.numeric(x), d), big.mark = ".", decimal.mark = ",",
+         nsmall = d, trim = TRUE)
+}
+etiqueta_mes <- function(x) paste(meses_es[as.integer(format(x, "%m"))], format(x, "%Y"))
+
+verificar_columnas <- function(df, requeridas, nombre) {
+  faltan <- setdiff(requeridas, names(df))
+  if (length(faltan) > 0) {
+    stop("En '", nombre, "' faltan las columnas: ", paste(faltan, collapse = ", "),
+         ". Columnas disponibles: ", paste(names(df), collapse = ", "), call. = FALSE)
+  }
+  invisible(df)
+}
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(
+      plot.title = element_text(face = "bold", size = 13, color = "#1e293b"),
+      plot.subtitle = element_text(color = "#475569", size = 11),
+      axis.title = element_text(color = "#334155", size = 10, face = "bold"),
+      axis.text.x = element_text(angle = 45, hjust = 1, color = "#475569"),
+      axis.text.y = element_text(color = "#475569"),
+      panel.grid.minor = element_blank()
+    )
+)
+
+# datos externos en repositorios públicos de GitHub
+url_subcuenca <- "https://raw.githubusercontent.com/dennierchavez/Tarea_3/refs/heads/main/Subcuenca_Liberia.geojson"
+url_serie     <- "https://raw.githubusercontent.com/dennierchavez/tarea_2/refs/heads/main/CHIRPS.csv"
+url_malla     <- "https://raw.githubusercontent.com/dennierchavez/Tarea_3/refs/heads/main/BD_CHIRPS_Diaria_Liberia.csv"
+
+subcuenca_raw <- st_read(url_subcuenca, quiet = TRUE)
+serie_raw     <- read_csv(url_serie, show_col_types = FALSE)
+malla_raw     <- read_csv(url_malla, show_col_types = FALSE)
+
+verificar_columnas(serie_raw, c("date", "precipitation", "tmean", "tmin", "tmax"),
+                   "serie puntual (CHIRPS.csv)")
+
+
+# 3.1 Capa vectorial: geometría válida y WGS84 (requisito de leaflet)
+crs_original <- st_crs(subcuenca_raw)$input
+tipo_geom    <- paste(unique(as.character(st_geometry_type(subcuenca_raw))), collapse = ", ")
+subcuenca_sf <- subcuenca_raw |> st_make_valid() |> st_transform(4326)
+
+# 3.2 Serie puntual: tipos, período y valores no válidos
+serie_puntual_df <- serie_raw |> 
+  mutate(
+    date = as.Date(date),
+    precipitation = as.numeric(precipitation)
+  ) |> 
+  filter(date >= inicio_periodo, date <= fin_periodo) |> 
+  arrange(date)
+
+n_ajustes_serie <- sum(is.na(serie_puntual_df$precipitation) |
+                         serie_puntual_df$precipitation < 0, na.rm = TRUE)
+serie_puntual_df <- serie_puntual_df |> 
+  mutate(precipitation = if_else(precipitation < 0, NA_real_, precipitation),
+         precipitation = coalesce(precipitation, 0))
+
+# 3.3 CHIRPS: nombres homogéneos, tipos y período
+malla_df <- malla_raw |> 
+  rename(any_of(c(fecha = "date", fecha = "Fecha",
+                  lluvia_mm = "chirps", lluvia_mm = "precip",
+                  lluvia_mm = "precipitation", lluvia_mm = "precipitacion_mm")))
+verificar_columnas(malla_df, c("fecha", "id", "lon", "lat", "lluvia_mm"),
+                   "malla CHIRPS (BD_CHIRPS_Diaria_Liberia.csv)")
+
+malla_df <- malla_df |> 
+  mutate(
+    fecha = as.Date(fecha),
+    id = as.character(id),
+    lluvia_mm = as.numeric(lluvia_mm),
+    lluvia_mm = if_else(lluvia_mm < 0, NA_real_, lluvia_mm)
+  ) |> 
+  filter(fecha >= inicio_periodo, fecha <= fin_periodo)
+n_na_malla <- sum(is.na(malla_df$lluvia_mm))
+malla_df   <- mutate(malla_df, lluvia_mm = coalesce(lluvia_mm, 0))
+
+# 3.4 Agregación por punto, capa de puntos y contención espacial
+resumen_puntos_df <- malla_df |> 
+  group_by(id, lon, lat) |> 
+  summarise(
+    dias_evaluados         = n(),
+    lluvia_acumulada_mm    = sum(lluvia_mm),
+    lluvia_media_diaria_mm = mean(lluvia_mm),
+    lluvia_max_24h_mm      = max(lluvia_mm),
+    .groups = "drop"
+  )
+
+puntos_sf <- st_as_sf(resumen_puntos_df, coords = c("lon", "lat"),
+                      crs = 4326, remove = FALSE)
+
+# Medir en CRTM05 (EPSG:8908), dibujar en WGS84 (EPSG:4326)
+subcuenca_crtm05 <- st_transform(subcuenca_sf, 8908)
+puntos_crtm05    <- st_transform(puntos_sf, 8908)
+puntos_dentro    <- st_filter(puntos_crtm05, subcuenca_crtm05, .predicate = st_intersects)
+puntos_wgs84     <- st_transform(puntos_dentro, 4326)
+
+n_puntos <- nrow(puntos_crtm05)
+n_dentro <- nrow(puntos_dentro)
+
+
+
+# 4.1 Descripción de los conjuntos de datos
+atributos_cuenca <- setdiff(names(subcuenca_raw), attr(subcuenca_raw, "sf_column"))
+tabla_datos <- tibble(
+  Conjunto = c("Subcuenca del río Liberia", "Serie diaria puntual (Liberia centro)",
+               "Malla de puntos CHIRPS diaria"),
+  Tipo = c("Vectorial (GeoJSON)", "Tabular (CSV)", "Tabular (CSV) con coordenadas"),
+  Registros = c(nrow(subcuenca_raw), nrow(serie_raw), nrow(malla_raw)),
+  Variables = c(paste(atributos_cuenca, collapse = ", "),
+                paste(names(serie_raw), collapse = ", "),
+                paste(names(malla_raw), collapse = ", ")),
+  `Geometría y SRC` = c(paste0(tipo_geom, "; ", crs_original),
+                        "No aplica",
+                        "POINT tras la conversión; EPSG:4326 (lon/lat)")
+)
+
+# 4.2 Serie temporal puntual
+curva_df <- serie_puntual_df |> mutate(precip_acumulada = cumsum(precipitation))
+precip_total <- sum(serie_puntual_df$precipitation)
+top_lluvias  <- serie_puntual_df |> slice_max(precipitation, n = 2, with_ties = FALSE) |> arrange(date)
+dias_lluvia  <- sum(serie_puntual_df$precipitation >= 1)
+fecha_max_temp <- slice_max(serie_puntual_df, tmean, n = 1, with_ties = FALSE)
+temp_rango   <- range(serie_puntual_df$tmean, na.rm = TRUE)
+temp_media   <- mean(serie_puntual_df$tmean, na.rm = TRUE)
+fecha_50     <- curva_df$date[which(curva_df$precip_acumulada >= 0.5 * precip_total)[1]]
+
+mensual <- serie_puntual_df |> 
+  mutate(mes = month(date)) |> 
+  group_by(mes) |> 
+  summarise(
+    lluvia_mm   = sum(precipitation),
+    dias_lluvia = sum(precipitation >= 1),
+    max_diaria  = max(precipitation),
+    tmean_mes   = mean(tmean, na.rm = TRUE),
+    .groups = "drop"
+  )
+pm <- function(m) as.numeric(mensual$lluvia_mm[mensual$mes == m])
+pct_seca      <- sum(pm(1), pm(2), pm(3), pm(4), na.rm = TRUE) / precip_total * 100
+pct_septiembre <- pm(9) / precip_total * 100
+canicula_visible <- mean(c(pm(7), pm(8)), na.rm = TRUE) < mean(c(pm(6), pm(9)), na.rm = TRUE)
+mes_mas_calido   <- meses_largo[mensual$mes[which.max(mensual$tmean_mes)]]
+
+tabla_mensual <- mensual |> 
+  transmute(
+    Mes = str_to_sentence(meses_largo[mes]),
+    `Lluvia total (mm)` = lluvia_mm,
+    `Días con lluvia ≥ 1 mm` = dias_lluvia,
+    `Máxima diaria (mm)` = max_diaria,
+    `Temperatura media (°C)` = tmean_mes
+  )
+
+# 4.3 Malla espacial
+tabla_pts   <- st_drop_geometry(puntos_wgs84)
+q_acum      <- quantile(tabla_pts$lluvia_acumulada_mm, c(0.25, 0.75))
+grupo_bajo  <- filter(tabla_pts, lluvia_acumulada_mm <= q_acum[1])
+grupo_alto  <- filter(tabla_pts, lluvia_acumulada_mm >= q_acum[2])
+acum_min    <- min(tabla_pts$lluvia_acumulada_mm)
+acum_max    <- max(tabla_pts$lluvia_acumulada_mm)
+dif_pct     <- (mean(grupo_alto$lluvia_acumulada_mm) / mean(grupo_bajo$lluvia_acumulada_mm) - 1) * 100
+punto_max   <- slice_max(tabla_pts, lluvia_acumulada_mm, n = 1, with_ties = FALSE)
+punto_max24 <- slice_max(tabla_pts, lluvia_max_24h_mm, n = 1, with_ties = FALSE)
+cor_lon     <- cor(tabla_pts$lluvia_acumulada_mm, tabla_pts$lon)
+cor_lat     <- cor(tabla_pts$lluvia_acumulada_mm, tabla_pts$lat)
+dir_ew      <- if (cor_lon > 0) "este" else "oeste"
+dir_ns      <- if (cor_lat > 0) "norte" else "sur"
+n_valores_unicos <- n_distinct(round(tabla_pts$lluvia_acumulada_mm, 3))
+```
+
+# Introducción
+
+La cuenca del río Liberia, en la vertiente del Pacífico Norte de Costa Rica, presenta un marcado gradiente altitudinal que se extiende desde las estribaciones del macizo volcánico Rincón de la Vieja (\~1.900 m s. n. m.) hasta las planicies aluviales del río Tempisque (\~40 m s. n. m.). El clima de esta región está dominado por una marcada estacionalidad: una época seca prolongada, una época lluviosa y, dentro de esta, una disminución relativa de la lluvia a mediados del año conocida como canícula o veranillo, rasgo característico del ciclo anual de precipitación en la vertiente Pacífica de América Central (Magaña et al., 1999). La variabilidad de este ciclo está asociada, además, a la influencia de los océanos tropicales circundantes (Alfaro, 2002) y a la circulación de bajo nivel sobre el mar Intra-Americano (Amador, 2008).
+
+Esta combinación de relieve y régimen climático genera vulnerabilidad hidrológica: durante temporales o lluvias convectivas intensas, los caudales pueden superar la capacidad del cauce y de la red de drenaje pluvial, con afectación a asentamientos del casco urbano de Liberia, como Barrio Condega, Pueblo Nuevo y El Capulín. Caracterizar cuándo y dónde llueve dentro de la subcuenca es, por tanto, un insumo básico para la gestión del riesgo. El período analizado, de enero a septiembre de 2026, se enmarca en el planteamiento del proyecto en una fase cálida del fenómeno ENOS.
+
+Para ello se combinan precipitación satelital calibrada (CHIRPS v3; Funk et al., 2015), temperatura de reanálisis (ERA5-Land; Muñoz-Sabater et al., 2021) y la delimitación oficial de la subcuenca (Dirección de Agua, 2024). El proyecto busca responder las siguientes preguntas:
+
+1.  **P1 (temporal):** ¿Cuál fue el patrón de la precipitación diaria en Liberia entre enero y septiembre de 2026 y cómo se manifestó la canícula?
+2.  **P2 (temporal):** ¿Cómo varió la temperatura media diaria y cuándo se registró su valor máximo?
+3.  **P3 (temporal):** ¿Cómo se comportó la curva masa de lluvia acumulada y cuándo ocurrieron sus mayores inflexiones?
+4.  **P4 (espacial):** ¿Cómo se distribuye espacialmente la lámina de precipitación acumulada dentro de la subcuenca y qué puntos registran los mayores acumulados?
+
+# Datos y métodos
+
+La cuenca del río Liberia tiene registrada un total de 29 estaciones meteorológicas, de las cuales 18 son de tipo *meteorológica automática*, nueve son *meteorológicas mecánicas* y, dos son *hidrológicas*. La ubicación de los equipos así como los períodos de registro de cada una se pueden visualizar a través del portal del Sistema de Información Geográfica LanammeUCR en [Visores cartográficos del LanammeUCR](https://experience.arcgis.com/experience/d7cc0fc11b484e168ab922423059576c). Una revisión de los datos disponibles arroja que los períodos de registro están afectados por pocas mediciones, salida de operación de los equipos y, en general no brindan una adecuada caracterización del régimen hídrico.
+
+Por lo anterior, se optó por utilizar el conjunto de datos *CHIRPS*, que ofrece una cobertura espacial y temporal más completa. Los datos de precipitación diaria se obtuvieron para el período comprendido entre el 1 de enero y el 30 de septiembre de 2026, y se complementaron con datos de temperatura media diaria del reanálisis *ERA5-Land* para el mismo período. Es importante indicar que el uso de datos *CHIRPS* se ha incluido en diversos estudios de clima, hidrología y geografía (Ugalde et al, 2023).
+
+```{mermaid}
+flowchart LR
+  A[Descarga de datos CHIRPS mediante scripts en R] --> B(Creación de archivo .csv)--> C(Carga de datos en documento computacional Quarto)
+  
+```
+
+Los datos CHIRPS para uso en este documento contienen información de precipitación diaria, con columnas que incluyen la fecha, el identificador de la estación, las coordenadas geográficas (longitud y latitud) y la cantidad de precipitación medida en milímetros.
+
+## Fuentes de datos
+
+Todos los datos se consumen de forma remota mediante enlaces directos (GitHub Raw), lo que asegura la reproducibilidad del documento:
+
+- **Precipitación:** estimaciones diarias CHIRPS v3 del Climate Hazards Center, con resolución de 0,05° (\~5,3 km) (Funk et al., 2015).
+- **Temperatura:** temperatura media, mínima y máxima diaria del producto ERA5-Land Daily Aggregated (Muñoz-Sabater et al., 2021).
+- **Subcuenca:** polígono de la subcuenca del río Liberia, del Sistema Nacional de Información Territorial (SNIT) y la Dirección de Agua (2024).
+
+## Descripción de los conjuntos de datos
+
+La @tbl-datos resume los tres conjuntos empleados: su tipo, el número de registros, sus variables y, para las capas espaciales, el tipo de geometría y el sistema de referencia de coordenadas (SRC).
+
+```{r}
+#| label: tbl-datos
+#| tbl-cap: "Conjuntos de datos utilizados en el proyecto"
+
+kable(tabla_datos, format.args = list(big.mark = "."))
+```
+
+La serie puntual contiene `r nrow(serie_puntual_df)` días dentro del período de análisis. La malla contiene `r n_puntos` puntos de muestreo y `r fmt(nrow(malla_df))` registros diarios dentro del período.
+
+## Preparación de los datos
+
+El código completo de preparación está plegado al inicio del documento. Los pasos aplicados y su justificación fueron:
+
+1.  **Reproyección de la subcuenca.** La capa se leyó en el SRC `r crs_original` y se transformó a WGS84 (EPSG:4326), porque `leaflet` solo acepta coordenadas longitud-latitud y `ggplot2` requiere que las capas compartan el SRC. La geometría se validó con `st_make_valid()`.
+2.  **Tipos y período.** Las fechas se convirtieron al tipo `Date` y se restringieron al intervalo del 1 de enero al 30 de septiembre de 2026, para que todas las series compartan el mismo período.
+3.  **Valores faltantes o inválidos.** Los valores de precipitación negativos (códigos de relleno) se trataron como faltantes y, junto con los `NA`, se sustituyeron por 0 mm (`r n_ajustes_serie` valores en la serie puntual y `r n_na_malla` en la malla). Esta decisión permite calcular acumulados, pero puede subestimar la lluvia si esos valores eran vacíos reales (ver Limitaciones).
+4.  **Agregación por punto.** Los `r fmt(nrow(malla_df))` registros diarios de la malla se resumieron por punto (acumulado, promedio y máximo en 24 h), lo que reduce el tamaño del documento y facilita su lectura.
+5.  **Contención espacial.** Se midió en CRTM05 (EPSG:8908), el sistema proyectado oficial de Costa Rica, con `st_filter()` para comprobar que los puntos pertenecen a la subcuenca; los resultados se devolvieron a WGS84 para su representación (criterio «medir en CRTM05, dibujar en WGS84»). `r if (n_dentro == n_puntos) paste0("Los ", n_puntos, " puntos quedaron dentro del límite de la subcuenca.") else paste0("Quedaron dentro ", n_dentro, " de los ", n_puntos, " puntos; los ", n_puntos - n_dentro, " restantes se excluyeron del análisis espacial.")`
+
+## Métodos de análisis
+
+Para las preguntas temporales (P1–P3) se calcularon totales, máximos y días con lluvia por mes, la serie diaria de temperatura con una tendencia local (LOESS) y la curva masa como suma acumulada diaria. Para la pregunta espacial (P4) se calcularon estadísticos por punto, la comparación entre los cuartiles inferior y superior de la lámina acumulada y la correlación entre esta y las coordenadas geográficas. Los resultados se representan con `ggplot2`, `plotly`, `DT` y `leaflet`.
+
+## Aplicación interactiva
+
+Como complemento del documento se desarrolló una aplicación interactiva, en el enlace [Cuenca del Río Liberia: Explorador Hidroclimático CHIRPS](https://dennierchavezgarro.shinyapps.io/proyecto-final/) se puede ejecutar sobre navegador.
+
+# Resultados
+
+## P1. Distribución temporal de la precipitación diaria
+
+La @fig-precip-diaria muestra la lluvia diaria en la estación central y la @tbl-mensual resume el comportamiento mensual.
+
+```{r}
+#| label: fig-precip-diaria
+#| fig-cap: "Precipitación diaria en Liberia, enero–septiembre de 2026 (CHIRPS v3)"
+#| fig-width: 9
+#| fig-height: 4.5
+
+ggplot(serie_puntual_df, aes(x = date, y = precipitation)) +
+  geom_col(fill = "#1d4ed8", width = 0.8, alpha = 0.85) +
+  scale_x_date(
+    date_breaks = "1 month",
+    labels = etiqueta_mes,
+    expand = expansion(mult = c(0.01, 0.01))
+  ) +
+  scale_y_continuous(
+    labels = label_number(suffix = " mm", decimal.mark = ","),
+    expand = expansion(mult = c(0, 0.08))
+  ) +
+  labs(
+    title = "Precipitación diaria",
+    subtitle = paste("Acumulado total:", fmt(precip_total, 1), "mm"),
+    x = "Fecha",
+    y = "Precipitación (mm/día)",
+    caption = "Fuente: CHIRPS v3 (Funk et al., 2015)."
+  )
+```
+
+```{r}
+#| label: tbl-mensual
+#| tbl-cap: "Resumen mensual de precipitación y temperatura media en Liberia (enero–septiembre de 2026)"
+
+kable(tabla_mensual, digits = 1, format.args = list(big.mark = ".", decimal.mark = ","))
+```
+
+En el período se acumularon `r fmt(precip_total, 1)` mm en `r dias_lluvia` días con lluvia igual o superior a 1 mm. Entre enero y abril cayó apenas el `r fmt(pct_seca, 1)` % del total, lo que corresponde a la época seca. En julio y agosto se acumularon `r fmt(pm(7), 1)` y `r fmt(pm(8), 1)` mm, frente a `r fmt(pm(6), 1)` mm en junio y `r fmt(pm(9), 1)` mm en septiembre; `r if (canicula_visible) "esta disminución relativa es consistente con la canícula" else "en estos datos no se aprecia una disminución clara de la lluvia a mediados del año, por lo que la canícula no es evidente"`. Los dos eventos diarios más intensos ocurrieron el `r fecha_larga(top_lluvias$date[1])` (`r fmt(top_lluvias$precipitation[1], 1)` mm) y el `r fecha_larga(top_lluvias$date[2])` (`r fmt(top_lluvias$precipitation[2], 1)` mm).
+
+## P2. Variación de la temperatura media diaria
+
+```{r}
+#| label: fig-temp
+#| fig-cap: "Temperatura media diaria y tendencia local LOESS en Liberia (ERA5-Land)"
+#| fig-width: 9.5
+#| fig-height: 4.8
+
+datos_temp <- serie_puntual_df |>
+  mutate(
+    etiqueta_tooltip = paste0(
+      "<b>Fecha:</b> ", format(date, "%d/%m/%Y"),
+      "<br><b>Temp. media:</b> ", round(tmean, 2), " °C",
+      "<br><b>Rango:</b> ", round(tmin, 1), " – ", round(tmax, 1), " °C"
+    )
+  )
+
+grafico_temp <- ggplot(datos_temp, aes(x = date, y = tmean)) +
+  geom_line(aes(text = etiqueta_tooltip, group = 1), color = "#ea580c", linewidth = 0.7) +
+  geom_smooth(method = "loess", formula = y ~ x, span = 0.2, se = FALSE,
+              color = "#b91c1c", linetype = "dashed", linewidth = 0.6) +
+  scale_x_date(
+    date_breaks = "1 month",
+    labels = etiqueta_mes,
+    expand = expansion(mult = c(0.01, 0.01))
+  ) +
+  scale_y_continuous(labels = label_number(suffix = " °C", decimal.mark = ",")) +
+  labs(title = "Temperatura media diaria", x = "Fecha", y = "Temperatura media (°C)")
+
+ggplotly(grafico_temp, tooltip = "text") |>
+  layout(
+    hoverlabel = list(bgcolor = "white", font = list(size = 11)),
+    margin = list(b = 85),
+    annotations = list(list(
+      text = "Línea continua: serie diaria | Línea discontinua: LOESS | Fuente: ERA5-Land (Muñoz-Sabater et al., 2021)",
+      xref = "paper", yref = "paper", x = 0, y = -0.32,
+      showarrow = FALSE, font = list(size = 10, color = "#64748b")
+    ))
+  ) |>
+  config(locale = "es", displaylogo = FALSE)
+```
+
+La @fig-temp indica que la temperatura media diaria osciló entre `r fmt(temp_rango[1], 1)` y `r fmt(temp_rango[2], 1)` °C, con un promedio de `r fmt(temp_media, 1)` °C. El valor máximo (`r fmt(fecha_max_temp$tmean, 1)` °C) se registró el `r fecha_larga(fecha_max_temp$date)`, y el mes con la mayor temperatura media fue `r mes_mas_calido` (@tbl-mensual).
+
+## P3. Curva masa de precipitación acumulada
+
+```{r}
+#| label: fig-curva-masa
+#| fig-cap: "Curva masa de precipitación acumulada en Liberia (CHIRPS v3)"
+#| fig-width: 9.5
+#| fig-height: 4.8
+
+datos_curva <- curva_df |>
+  mutate(
+    etiqueta_tooltip = paste0(
+      "<b>Fecha:</b> ", format(date, "%d/%m/%Y"), "<br>",
+      "<b>Lluvia diaria:</b> ", number(precipitation, accuracy = 0.01, decimal.mark = ","), " mm<br>",
+      "<b>Lluvia acumulada:</b> ", number(precip_acumulada, accuracy = 0.01, decimal.mark = ","), " mm"
+    )
+  )
+
+grafico_curva <- ggplot(datos_curva, aes(x = date, y = precip_acumulada)) +
+  geom_area(fill = "#0284c7", alpha = 0.25) +
+  geom_line(color = "#0369a1", linewidth = 0.8) +
+  geom_point(aes(text = etiqueta_tooltip), color = "#0284c7", size = 1.1, alpha = 0.7) +
+  scale_x_date(
+    date_breaks = "1 month",
+    labels = etiqueta_mes,
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  scale_y_continuous(
+    labels = label_number(suffix = " mm", decimal.mark = ","),
+    expand = expansion(mult = c(0, 0.08))
+  ) +
+  labs(title = "Curva masa de precipitación acumulada", x = "Fecha",
+       y = "Precipitación acumulada (mm)")
+
+ggplotly(grafico_curva, tooltip = "text") |>
+  layout(
+    hoverlabel = list(bgcolor = "white", font = list(size = 11)),
+    margin = list(b = 85),
+    annotations = list(list(
+      text = "Área sombreada: volumen acumulado | Fuente: CHIRPS v3 (Funk et al., 2015)",
+      xref = "paper", yref = "paper", x = 0, y = -0.32,
+      showarrow = FALSE, font = list(size = 10, color = "#64748b")
+    ))
+  ) |>
+  config(locale = "es", displaylogo = FALSE)
+```
+
+La @fig-curva-masa muestra una curva casi horizontal durante la época seca y un aumento de pendiente con el inicio de las lluvias. El volumen final fue de `r fmt(max(curva_df$precip_acumulada), 1)` mm al 30 de septiembre y la mitad de ese total se alcanzó el `r fecha_larga(fecha_50)`. Septiembre aportó el `r fmt(pct_septiembre, 1)` % del acumulado, y las mayores inflexiones coinciden con los eventos de `r fmt(top_lluvias$precipitation[1], 1)` y `r fmt(top_lluvias$precipitation[2], 1)` mm en 24 horas.
+
+## P4. Distribución espacial de la precipitación acumulada
+
+La @tbl-puntos presenta las métricas de los `r n_dentro` puntos de control y la @fig-mapa-estatico y la @fig-mapa-interactivo muestran su distribución espacial.
+
+```{r}
+#| label: tbl-puntos
+#| tbl-cap: "Estadísticos de precipitación en los puntos de control CHIRPS (enero–septiembre de 2026)"
+
+tabla_pts |> 
+  select(
+    `ID` = id,
+    Longitud = lon,
+    Latitud = lat,
+    `Días` = dias_evaluados,
+    `Acumulado (mm)` = lluvia_acumulada_mm,
+    `Promedio diario (mm)` = lluvia_media_diaria_mm,
+    `Máximo en 24 h (mm)` = lluvia_max_24h_mm
+  ) |> 
+  datatable(
+    rownames = FALSE,
+    options = list(
+      pageLength = 8,
+      autoWidth = TRUE,
+      language = list(
+        search = "Buscar:",
+        lengthMenu = "Mostrar _MENU_ puntos",
+        info = "Mostrando _START_ a _END_ de _TOTAL_ puntos",
+        paginate = list(previous = "Anterior", `next` = "Siguiente")
+      )
+    )
+  ) |> 
+  formatRound(c("Longitud", "Latitud"), digits = 5) |> 
+  formatRound(c("Acumulado (mm)", "Promedio diario (mm)", "Máximo en 24 h (mm)"), digits = 2)
+```
+
+```{r}
+#| label: fig-mapa-estatico
+#| fig-cap: "Precipitación acumulada en los puntos de control de la subcuenca del río Liberia (enero–septiembre de 2026)"
+#| fig-width: 8.5
+#| fig-height: 6.5
+
+ggplot() +
+  geom_sf(data = subcuenca_sf, fill = "#f8fafc", color = "#1e293b", linewidth = 0.8) +
+  geom_sf(
+    data = puntos_wgs84,
+    aes(color = lluvia_acumulada_mm, size = lluvia_acumulada_mm),
+    alpha = 0.85
+  ) +
+  scale_color_viridis_c(
+    option = "viridis",
+    name = "Lluvia total\n(mm)",
+    labels = label_comma(big.mark = ".", decimal.mark = ",")
+  ) +
+  scale_size_continuous(range = c(3.5, 8.5), guide = "none") +
+  annotation_scale(location = "bl", width_hint = 0.25) +
+  annotation_north_arrow(
+    location = "tr", which_north = "true",
+    style = north_arrow_minimal(line_col = "#1e293b")
+  ) +
+  coord_sf() +
+  labs(
+    title = "Precipitación acumulada por puntos CHIRPS",
+    subtitle = "Subcuenca del río Liberia, Guanacaste (enero–septiembre de 2026)",
+    x = "Longitud", y = "Latitud",
+    caption = "Fuentes: CHIRPS v3 (Funk et al., 2015); SNIT / Dirección de Agua (2024)."
+  ) +
+  theme(axis.text.x = element_text(angle = 0, hjust = 0.5))
+```
+
+```{r}
+#| label: fig-mapa-interactivo
+#| fig-cap: "Mapa interactivo de la precipitación acumulada y los puntos de control en la subcuenca del río Liberia"
+
+paleta_precip <- colorNumeric(
+  palette = "YlGnBu",
+  domain = puntos_wgs84$lluvia_acumulada_mm
+)
+
+leaflet() |> 
+  addProviderTiles(providers$OpenStreetMap, group = "Mapa claro (OSM)") |> 
+  addProviderTiles(providers$Esri.WorldImagery, group = "Satélite (Esri)") |> 
+  addPolygons(
+    data = subcuenca_sf,
+    color = "#03045e", weight = 2.5, opacity = 0.9,
+    fillColor = "#0077b6", fillOpacity = 0.15,
+    group = "Límite de la subcuenca",
+    label = "Subcuenca del río Liberia"
+  ) |> 
+  addCircleMarkers(
+    data = puntos_wgs84,
+    radius = ~rescale(lluvia_acumulada_mm, to = c(6, 13)),
+    color = "#0f172a", weight = 1.2,
+    fillColor = ~paleta_precip(lluvia_acumulada_mm),
+    fillOpacity = 0.9,
+    group = "Precipitación acumulada",
+    popup = ~paste0(
+      "<div style='font-family: Inter, sans-serif; font-size:12px;'>",
+      "<h5 style='margin:0 0 4px 0; color:#0369a1;'>Punto ID: ", id, "</h5>",
+      "<b>Lluvia acumulada:</b> <span style='color:#b91c1c;'>", round(lluvia_acumulada_mm, 1), " mm</span><br>",
+      "<b>Promedio diario:</b> ", round(lluvia_media_diaria_mm, 2), " mm/día<br>",
+      "<b>Máximo en 24 h:</b> ", round(lluvia_max_24h_mm, 1), " mm<br>",
+      "<b>Coordenadas:</b> (", round(lat, 4), ", ", round(lon, 4), ")",
+      "</div>"
+    ),
+    label = ~paste0("Punto ", id, ": ", round(lluvia_acumulada_mm, 1), " mm")
+  ) |> 
+  addLegend(
+    pal = paleta_precip,
+    values = puntos_wgs84$lluvia_acumulada_mm,
+    title = "Precipitación (mm)",
+    position = "bottomright", opacity = 0.9
+  ) |> 
+  addScaleBar(position = "bottomleft", options = scaleBarOptions(imperial = FALSE)) |> 
+  addLayersControl(
+    baseGroups = c("Mapa claro (OSM)", "Satélite (Esri)"),
+    overlayGroups = c("Límite de la subcuenca", "Precipitación acumulada"),
+    options = layersControlOptions(collapsed = FALSE)
+  ) |> 
+  addControl(
+    html = "<div style='background:rgba(255,255,255,0.85); padding:3px 6px; font-size:11px; border-radius:3px;'>Fuentes: CHIRPS v3 | SNIT</div>",
+    position = "bottomleft"
+  )
+```
+
+La lámina acumulada varió entre `r fmt(acum_min)` y `r fmt(acum_max)` mm entre los puntos. El 25 % de los puntos con menos lluvia acumuló entre `r fmt(min(grupo_bajo$lluvia_acumulada_mm))` y `r fmt(max(grupo_bajo$lluvia_acumulada_mm))` mm, y el 25 % con más lluvia, entre `r fmt(min(grupo_alto$lluvia_acumulada_mm))` y `r fmt(max(grupo_alto$lluvia_acumulada_mm))` mm; en promedio, el cuartil superior superó al inferior en un `r fmt(dif_pct)` %. La lámina acumulada se correlaciona con la longitud (r = `r fmt(cor_lon, 2)`) y con la latitud (r = `r fmt(cor_lat, 2)`), de modo que tiende a aumentar hacia el `r dir_ew` y hacia el `r dir_ns`. El punto con mayor acumulado fue el ID `r punto_max$id` (`r fmt(punto_max$lluvia_acumulada_mm, 1)` mm) y la mayor lluvia en 24 horas se registró en el punto ID `r punto_max24$id` (`r fmt(punto_max24$lluvia_max_24h_mm, 1)` mm).
+
+# Discusión y conclusiones
+
+## Respuesta a las preguntas
+
+**P1.** La lluvia en Liberia se concentró en la segunda parte del período: la época seca (enero–abril) aportó solo el `r fmt(pct_seca, 1)` % del total y la lluvia se intensificó después. `r if (canicula_visible) "Entre junio y septiembre se observó una reducción en julio y agosto, consistente con la canícula." else "No se identificó una reducción clara en julio y agosto, por lo que la canícula no se evidencia con estos datos."`
+
+**P2.** La temperatura media diaria varió entre `r fmt(temp_rango[1], 1)` y `r fmt(temp_rango[2], 1)` °C y su máximo se registró el `r fecha_larga(fecha_max_temp$date)`.
+
+**P3.** La curva masa alcanzó `r fmt(max(curva_df$precip_acumulada), 1)` mm. Su mitad se alcanzó el `r fecha_larga(fecha_50)` y las mayores inflexiones coinciden con los eventos de mayor intensidad diaria.
+
+**P4.** La precipitación acumulada no es homogénea en la subcuenca: el cuartil superior supera en promedio al inferior en un `r fmt(dif_pct)` %, con un gradiente hacia el `r dir_ew` y el `r dir_ns`. Este patrón es compatible con un control orográfico, pero esta interpretación requiere incorporar la altitud de los puntos para confirmarse.
+
+## Limitaciones
+
+- **Resolución espacial.** CHIRPS (\~5,3 km) y ERA5-Land (\~9 km) pueden suavizar tormentas convectivas locales. Si los `r n_puntos` puntos se ubican a una distancia menor que el tamaño del píxel, varios comparten el mismo valor (hay `r n_valores_unicos` valores de acumulado distintos), por lo que no son observaciones independientes.
+- **Ausencia de validación.** Los productos satelitales y de reanálisis no se contrastaron con estaciones pluviográficas del Instituto Meteorológico Nacional (IMN) ni con registros de caudal.
+- **Tratamiento de faltantes.** La sustitución de valores faltantes por 0 mm puede subestimar la lluvia.
+- **Altitud.** Sin una variable de elevación no se puede separar formalmente la parte alta de la parte baja; la comparación se hizo por cuartiles de lluvia y por correlación con las coordenadas, lo que describe un patrón pero no demuestra su causa.
+
+
+## Mejoras posibles de la aplicación
+
+- Incorporar la altitud (modelo digital de elevación) como control para comparar la parte alta y la baja de la subcuenca.
+- Permitir elegir el rango de fechas y la variable (precipitación o temperatura), y descargar los datos filtrados.
+- Añadir el contraste con estaciones del IMN y una alerta visual de umbrales de lluvia diaria.
+
+
+# Referencias bibliográficas
+
+Alfaro, E. J. (2002). Some characteristics of the annual precipitation cycle in Central America and their relationships with its surrounding tropical oceans. *Tópicos Meteorológicos y Oceanográficos, 9*(2), 88–103.
+
+Allaire, J. J., Teague, C., Scheidegger, C., Xie, Y., & Dervieux, C. (2022). *Quarto* \[Software\]. https://doi.org/10.5281/zenodo.5960048
+
+Amador, J. A. (2008). The Intra-Americas Sea low-level jet: Overview and future research. *Annals of the New York Academy of Sciences, 1146*(1), 153–188. https://doi.org/10.1196/annals.1446.012
+
+Chang, W., Cheng, J., Allaire, J. J., Sievert, C., Schloerke, B., Xie, Y., Allen, J., McPherson, J., Dipert, A., & Borges, B. (2024). *shiny: Web application framework for R* (R package). https://shiny.posit.co/
+
+Cheng, J., Schloerke, B., Karambelkar, B., & Xie, Y. (2024). *leaflet: Create interactive web maps with the JavaScript 'Leaflet' library* (R package). https://rstudio.github.io/leaflet/
+
+Dirección de Agua, Ministerio de Ambiente y Energía (MINAE). (2024). *Delimitación de cuencas hidrográficas de Costa Rica*. Sistema Nacional de Información Territorial (SNIT). https://www.snitcr.go.cr/
+
+Dunnington, D. (2023). *ggspatial: Spatial data framework for ggplot2* (R package). https://paleolimbot.github.io/ggspatial/
+
+Funk, C., Peterson, P., Landsfeld, M., Pedreros, D., Verdin, J., Shukla, S., Husak, G., Rowland, J., Harrison, L., Hoell, A., & Michaelsen, J. (2015). The climate hazards infrared precipitation with stations—A new environmental record for monitoring extremes. *Scientific Data, 2*, Artículo 150066. https://doi.org/10.1038/sdata.2015.66
+
+Magaña, V., Amador, J. A., & Medina, S. (1999). The midsummer drought over Mexico and Central America. *Journal of Climate, 12*(6), 1577–1588. https://doi.org/10.1175/1520-0442(1999)012\<1577:TMDOMA\>2.0.CO;2
+
+Muñoz-Sabater, J., Dutra, E., Agustí-Panareda, A., Albergel, C., Arduini, G., Balsamo, G., Boussetta, S., Choulga, M., Harrigan, S., Hersbach, H., Martens, B., Miralles, D. G., Piles, M., Rodríguez-Fernández, N. J., Zsoter, E., Buontempo, C., & Thépaut, J.-N. (2021). ERA5-Land: A state-of-the-art global reanalysis dataset for land applications. *Earth System Science Data, 13*(9), 4349–4383. https://doi.org/10.5194/essd-13-4349-2021
+
+Pebesma, E. (2018). Simple features for R: Standardized support for spatial vector data. *The R Journal, 10*(1), 439–446. https://doi.org/10.32614/RJ-2018-009
+
+Pebesma, E., & Bivand, R. (2023). *Spatial data science: With applications in R*. Chapman and Hall/CRC. https://doi.org/10.1201/9780429459016
+
+R Core Team. (2025). *R: A language and environment for statistical computing*. R Foundation for Statistical Computing. https://www.R-project.org/
+
+Sievert, C. (2020). *Interactive web-based data visualization with R, plotly, and shiny*. Chapman and Hall/CRC. https://plotly-r.com
+
+Wickham, H. (2016). *ggplot2: Elegant graphics for data analysis*. Springer-Verlag.
+
+Wickham, H., Averick, M., Bryan, J., Chang, W., McGowan, L. D., François, R., Grolemund, G., Hayes, A., Henry, L., Hester, J., Kuhn, M., Pedersen, T. L., Miller, E., Bache, S. M., Müller, K., Ooms, J., Robinson, D., Seidel, D. P., Spinu, V., … Yutani, H. (2019). Welcome to the tidyverse. *Journal of Open Source Software, 4*(43), 1686. https://doi.org/10.21105/joss.01686
+
+Wickham, H., Çetinkaya-Rundel, M., & Grolemund, G. (2023). *R for data science* (2.ª ed.). O'Reilly Media. https://r4ds.hadley.nz/
+
+Xie, Y., Cheng, J., & Tan, X. (2024). *DT: A wrapper of the JavaScript library 'DataTables'* (R package). https://rstudio.github.io/DT/
+
+# Declaración de uso de asistentes de inteligencia artificial
+
+En cumplimiento con los lineamientos del curso PF-0953, se declara el uso de asistentes de inteligencia artificial como herramienta de apoyo: Gemini (Google), para la depuración de sintaxis en Quarto y la estructuración de las operaciones geoespaciales con `sf`; y Claude (Anthropic), para la reorganización del documento en formato de artículo y la depuración del código.  Adicional se agregó un control `</> Código. Todos los procedimientos, datos, mapas e interpretaciones fueron verificados, adaptados y redactados por el autor.
